@@ -9,7 +9,6 @@
 #include <memory>
 #include <string>
 #include <string_view>
-#include <unordered_set>
 #include <vector>
 
 #include <systemc>
@@ -17,7 +16,8 @@
 #include <boost/property_tree/xml_parser.hpp>
 #include <fc4sc.hpp>
 #include <crave/ConstrainedRandom.hpp>
-#include <crave/experimental/Experimental.hpp>
+#include <crave/experimental/SequenceItem.hpp>
+#include <crave/experimental/Variable.hpp>
 #include <crave/utils/Logging.hpp>
 
 #include "jbfifo.h"
@@ -27,29 +27,48 @@ using namespace uvm;
 
 namespace {
 
-constexpr int kWidth = 16;
-constexpr int kDepth = 8;
+constexpr int kWidth = 32;
+constexpr int kDepth = 256;
 // Count the memory, din and rdat, and the two named TLM channel slots.
 constexpr unsigned kCapacity = kDepth + 4;
 const sc_time kClockPeriod(1, SC_NS);
 const sc_time kQuietWindow(16, SC_NS);
 using Data = ac_int<kWidth, false>;
+constexpr std::uint64_t kPayloadValueCount = std::uint64_t{1} << kWidth;
+constexpr std::uint32_t kPayloadMask = kPayloadValueCount - 1;
+
+class PayloadToggles {
+public:
+    void observe(std::uint32_t word) {
+        if (has_previous)
+            toggled |= previous ^ word;
+        previous = word;
+        has_previous = true;
+    }
+
+    std::uint32_t missing_bits() const {
+        return kPayloadMask & ~toggled;
+    }
+
+private:
+    std::uint32_t previous = 0;
+    std::uint32_t toggled = 0;
+    bool has_previous = false;
+};
 
 struct FifoPayload : crave::crv_sequence_item {
-    static constexpr unsigned value_count = 1u << kWidth;
-    crave::crv_variable<unsigned> value{"value"};
+    crave::crv_variable<std::uint32_t> value{"value"};
     crave::crv_constraint width{
-        "width", crave::dist(value(), crave::make_distribution(crave::range<unsigned>(0, value_count - 1)))
+        "width", crave::dist(value(), crave::make_distribution(
+            crave::weighted_range<std::uint32_t>(0, kPayloadMask, kPayloadValueCount)))
     };
-    crave::crv_constraint unique_values{"unique_values"};
 
     explicit FifoPayload(crave::crv_object_name) {}
 
-    bool next(unsigned& word) {
+    bool next(std::uint32_t& word) {
         if (!randomize())
             return false;
         word = value;
-        unique_values &= crave::crv_constraint(value() != word);
         return true;
     }
 };
@@ -484,6 +503,7 @@ public:
         }
 
         ++outputs;
+        output_toggles.observe(event.data.to_uint());
         if (expected.empty()) {
             UVM_ERROR("UNEXPECTED_OUTPUT", "Received data with no pending input");
             return;
@@ -505,6 +525,13 @@ public:
         } else {
             UVM_INFO("FIFO_COUNT", counts, UVM_LOW);
         }
+        if (const auto missing = output_toggles.missing_bits(); missing != 0) {
+            UVM_ERROR("FIFO_TOGGLE", "Output bits without a transition (decimal mask): " +
+                      std::to_string(missing));
+        } else {
+            UVM_INFO("FIFO_TOGGLE", "All " + std::to_string(kWidth) +
+                     " output data bits toggled across completed transfers", UVM_LOW);
+        }
         if (expect_saturation) {
             if (blocked != 1 || resumed != 1) {
                 UVM_ERROR("FIFO_FULL", "Expected one saturation and recovery, observed " +
@@ -522,6 +549,7 @@ private:
     uvm_analysis_port<FifoEvent> coverage_events{"coverage_events"};
 
     std::deque<Data> expected;
+    PayloadToggles output_toggles;
     unsigned inputs = 0;
     unsigned outputs = 0;
     unsigned blocked = 0;
@@ -621,7 +649,6 @@ public:
         const auto crave_seed = seed == 0 ? 1 : seed;
         crave::set_global_seed(crave_seed);
         payload = std::make_unique<FifoPayload>("payload");
-        generated_words = 0;
         UVM_INFO("FIFO_SEED", "Payload seed " + std::to_string(seed) +
                  ", CRAVE seed " + std::to_string(crave_seed), UVM_LOW);
     }
@@ -637,20 +664,20 @@ private:
         Sequence::type_id::destroy(sequence);
     }
 
-    std::vector<Data> random_words(unsigned count) {
-        if (count > FifoPayload::value_count - generated_words) {
-            UVM_FATAL("FIFO_RANDOM", "Requested more unique words than the data width allows");
-        }
-
+    std::vector<Data> random_words(unsigned count, bool exercise_all_bits = false) {
         std::vector<Data> words;
         words.reserve(count);
         for (unsigned i = 0; i < count; ++i) {
-            unsigned value = 0;
+            if (exercise_all_bits && i == 1) {
+                words.push_back(~words.front());
+                continue;
+            }
+
+            std::uint32_t value = 0;
             if (!payload->next(value)) {
                 UVM_FATAL("FIFO_RANDOM", "CRAVE could not solve the FIFO payload constraints");
             }
             words.emplace_back(value);
-            ++generated_words;
         }
         return words;
     }
@@ -689,7 +716,6 @@ private:
 
     FifoVirtualSequencer* sequencer = nullptr;
     std::unique_ptr<FifoPayload> payload;
-    unsigned generated_words = 0;
 };
 
 class OrderSequence : public uvm_sequence<> {
@@ -705,7 +731,7 @@ public:
         if (!parent) {
             UVM_FATAL("CONFIG", "OrderSequence requires a FifoVirtualSequence parent");
         }
-        parent->send(parent->random_words(kDepth));
+        parent->send(parent->random_words(kDepth, true));
         parent->drain(kDepth);
 
         parent->send(parent->random_words(kDepth));
@@ -739,7 +765,7 @@ public:
         if (!parent) {
             UVM_FATAL("CONFIG", "FullSequence requires a FifoVirtualSequence parent");
         }
-        parent->send(parent->random_words(kCapacity));
+        parent->send(parent->random_words(kCapacity, true));
         const auto pending = parent->random_words(1);
         if (parent->send(pending, FifoOperation::probe_full)) {
             parent->drain(expected_count);
@@ -808,15 +834,20 @@ public:
         phase.raise_objection(this);
         crave::set_global_seed(42);
         FifoPayload payload("payload");
-        std::unordered_set<unsigned> seen;
+        PayloadToggles toggles;
         for (unsigned i = 0; i < OrderSequence::expected_count; ++i) {
-            unsigned word = 0;
+            std::uint32_t word = 0;
             if (!payload.next(word)) {
                 UVM_FATAL("FIFO_RANDOM", "CRAVE failed to generate a payload");
             }
-            if (word >= FifoPayload::value_count || !seen.insert(word).second) {
-                UVM_ERROR("FIFO_RANDOM", "Out-of-range or duplicate payload " + std::to_string(word));
+            if ((word & ~kPayloadMask) != 0) {
+                UVM_ERROR("FIFO_RANDOM", "Out-of-range payload " + std::to_string(word));
             }
+            toggles.observe(word);
+        }
+        if (const auto missing = toggles.missing_bits(); missing != 0) {
+            UVM_ERROR("FIFO_RANDOM", "Random payload bits without a transition (decimal mask): " +
+                      std::to_string(missing));
         }
         if (payload.randomize_with(payload.value() == 0u, payload.value() == 1u)) {
             UVM_ERROR("FIFO_RANDOM", "CRAVE accepted contradictory constraints");

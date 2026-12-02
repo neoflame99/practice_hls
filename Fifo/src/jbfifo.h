@@ -15,7 +15,7 @@ SC_MODULE( JbFifo){
     sc_out<bool> SC_NAMED(o_empty);
     sc_out<bool> SC_NAMED(o_full );
 
-    #pragma hls_aggregate variable=mem
+    #pragma hls_mem singleport
     ac_int<W,false> mem[2][D/2];
     ac_int<W,false> din, reg_din, rdat;
     ac_int<ac::log2_ceil<D>::val,false> wptr, rptr;
