@@ -1,3 +1,11 @@
+//-- ECC Function designed for HLS(High Level Synthesis).
+//--  
+//-- ECC: SEC/DED(Single Error Correction and Double Error Detection)
+//-- Reference: 
+//--    1) https://lawofnumber.tistory.com/entry/%ED%95%B4%EB%B0%8D%EC%BD%94%EB%93%9C-%EC%9B%90%EB%A6%AC%EC%99%80-%ED%8C%A8%EB%A6%AC%ED%8B%B0-%EC%97%B0%EC%82%B0%EC%9D%84-%ED%99%9C%EC%9A%A9%ED%95%9C-ECC-%EC%97%90%EB%9F%AC-%EA%B2%80%EC%B6%9C-%EC%9B%90%EB%A6%AC
+//--    2) https://blaxsior-repository.tistory.com/152
+//-- 
+//-- 
 
 #ifndef _JB_ECC_H_ 
 #define _JB_ECC_H_
